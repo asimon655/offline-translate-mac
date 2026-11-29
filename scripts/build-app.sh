@@ -3,12 +3,13 @@
 #
 #   scripts/build-app.sh --dev              # fast: the app uses the library's dev venv instead of a bundled Python
 #   scripts/build-app.sh                    # release: bundles Python + offline-translate, ad-hoc signed
-#   scripts/build-app.sh --dmg              # ... and makes dist/OfflineTranslate-<version>.dmg + a Homebrew cask
+#   scripts/build-app.sh --dmg              # ... and makes dist/OfflineTranslate-<version>-<AppleSilicon|Intel>.dmg
+#   ARCH=x86_64 scripts/build-app.sh --dmg  # the Intel build (works on Apple Silicon too, through Rosetta)
 #   SIGN_ID="Developer ID Application: …" NOTARY_PROFILE=<notarytool profile> scripts/build-app.sh --dmg
 #   SIGN_ID="OfflineTranslate Dev" scripts/build-app.sh --dev   # a self-signed cert from Keychain Access
 #
-# Env: LIB_DIR (offline-translate checkout, default ../offline-translate), PY_VERSION (default 3.14),
-#      VERSION (default from packaging/version), SIGN_ID (default "-" = ad-hoc), NOTARY_PROFILE.
+# Env: ARCH (arm64 or x86_64, default: this Mac's), LIB_DIR (offline-translate checkout, default ../offline-translate),
+#      PY_VERSION (default 3.14 on arm64, 3.11 on x86_64), VERSION (default from packaging/version), SIGN_ID (default "-" = ad-hoc), NOTARY_PROFILE.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,8 +24,16 @@ for arg in "$@"; do
   esac
 done
 
+# Target architecture. Intel needs an older Python: ai-edge-litert 1.0.1 (cp39-cp311) is the last LiteRT release
+# with macOS x86_64 wheels, so the Intel build pins it and Python 3.11.
+ARCH="${ARCH:-$([[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == 1 ]] && echo arm64 || uname -m)}"
+case "$ARCH" in
+  arm64)  PY_ARCH=aarch64; DEFAULT_PY=3.14; EXTRA_REQS=(); ARCH_NAME=AppleSilicon ;;
+  x86_64) PY_ARCH=x86_64;  DEFAULT_PY=3.11; EXTRA_REQS=("ai-edge-litert==1.0.1"); ARCH_NAME=Intel ;;
+  *) echo "unknown ARCH $ARCH (use arm64 or x86_64)" >&2; exit 2 ;;
+esac
 LIB_DIR="${LIB_DIR:-$ROOT/../offline-translate}"
-PY_VERSION="${PY_VERSION:-3.14}"
+PY_VERSION="${PY_VERSION:-$DEFAULT_PY}"
 VERSION="${VERSION:-$(cat packaging/version)}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 # Default: the local "OfflineTranslate Dev" certificate if there is one (keeps the Accessibility permission across
@@ -37,9 +46,15 @@ APP="$ROOT/build/Offline Translate.app"
 CONTENTS="$APP/Contents"
 step() { printf '\n==> %s\n' "$*"; }
 
-step "Compiling (release)"
-scripts/swift build -c release --arch arm64 2>&1 | grep -v "search path .* not found" || true
-BIN="$(scripts/swift build -c release --arch arm64 --show-bin-path 2>/dev/null | tail -1)/OfflineTranslate"
+# An x86_64 Python on Apple Silicon (installing packages into it, checking it) runs through Rosetta.
+if [[ $ARCH == x86_64 && "$(sysctl -n hw.optional.arm64 2>/dev/null)" == 1 ]] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+  echo "building for Intel on Apple Silicon needs Rosetta: softwareupdate --install-rosetta --agree-to-license" >&2
+  exit 1
+fi
+
+step "Compiling (release, $ARCH)"
+scripts/swift build -c release --arch "$ARCH" 2>&1 | grep -v "search path .* not found" || true
+BIN="$(scripts/swift build -c release --arch "$ARCH" --show-bin-path 2>/dev/null | tail -1)/OfflineTranslate"
 [[ -x "$BIN" ]] || { echo "build failed" >&2; exit 1; }
 
 step "Assembling $APP"
@@ -61,14 +76,14 @@ if [[ $DEV == 1 ]]; then
   echo "dev build: helper runs from $PY"
 else
   HELPER="$CONTENTS/Resources/helper"
-  step "Bundling Python $PY_VERSION (python-build-standalone via uv)"
-  uv python install "$PY_VERSION" --no-bin --install-dir "$ROOT/build/python" >/dev/null
-  SRC_PY="$(ls -d "$ROOT"/build/python/cpython-"$PY_VERSION".*-macos-aarch64-none | sort -V | tail -1)"
+  step "Bundling Python $PY_VERSION for $ARCH (python-build-standalone via uv)"
+  uv python install "cpython-$PY_VERSION-macos-$PY_ARCH-none" --no-bin --install-dir "$ROOT/build/python" >/dev/null
+  SRC_PY="$(ls -d "$ROOT"/build/python/cpython-"$PY_VERSION".*-macos-"$PY_ARCH"-none | sort -V | tail -1)"
   cp -R "$SRC_PY" "$HELPER"
   rm -f "$HELPER/lib/python$PY_VERSION/EXTERNALLY-MANAGED"
 
   step "Installing offline-translate from $LIB_DIR"
-  uv pip install --quiet --python "$HELPER/bin/python3" "$LIB_DIR"
+  uv pip install --quiet --python "$HELPER/bin/python3" "$LIB_DIR" ${EXTRA_REQS[@]+"${EXTRA_REQS[@]}"}
 
   step "Trimming"
   STD="$HELPER/lib/python$PY_VERSION"
@@ -86,6 +101,17 @@ else
     "import offline_translate, offline_translate.engine, ai_edge_litert, numpy, sentencepiece; print('offline_translate', offline_translate.__version__)"
   du -sh "$HELPER" | awk '{print "helper size: " $1}'
 fi
+
+step "Checking every binary is $ARCH"
+WRONG=0
+while IFS= read -r -d '' f; do
+  if file -b "$f" | grep -q "Mach-O" && ! lipo -archs "$f" 2>/dev/null | tr ' ' '\n' | grep -qx "$ARCH"; then
+    echo "not $ARCH: ${f#"$CONTENTS/"} ($(lipo -archs "$f" 2>/dev/null))" >&2
+    WRONG=1
+  fi
+done < <(find "$CONTENTS" -type f \( -name "*.so" -o -name "*.dylib" -o -perm -u+x \) -print0)
+[[ $WRONG == 0 ]] || { echo "the app contains binaries for the wrong architecture" >&2; exit 1; }
+echo "ok"
 
 step "Signing ($([[ $SIGN_ID == - ]] && echo ad-hoc || echo "$SIGN_ID"))"
 SIGN_OPTS=(--force --sign "$SIGN_ID")
@@ -120,14 +146,15 @@ if [[ $DMG == 1 ]]; then
   rm -rf "$STAGE" && mkdir -p "$STAGE"
   cp -R "$APP" "$STAGE/"
   ln -s /Applications "$STAGE/Applications"
-  DMG_PATH="dist/OfflineTranslate-$VERSION.dmg"
+  DMG_PATH="dist/OfflineTranslate-$VERSION-$ARCH_NAME.dmg"
   hdiutil create -quiet -volname "Offline Translate" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH"
   [[ $SIGN_ID == "Developer ID"* ]] && codesign --sign "$SIGN_ID" --timestamp "$DMG_PATH"
   [[ -n "${NOTARY_PROFILE:-}" ]] && xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait && xcrun stapler staple "$DMG_PATH"
-  SHA="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
-  sed -e "s/__VERSION__/$VERSION/g" -e "s/__SHA256__/$SHA/" packaging/offline-translate.rb.template > dist/offline-translate.rb
   ls -lh "$DMG_PATH" | awk '{print "dmg: " $9 " (" $5 ")"}'
-  echo "cask: dist/offline-translate.rb"
+  # The Homebrew cask covers both architectures: scripts/make-cask.sh once both DMGs are in dist/.
+  if [[ -f "dist/OfflineTranslate-$VERSION-AppleSilicon.dmg" && -f "dist/OfflineTranslate-$VERSION-Intel.dmg" ]]; then
+    VERSION="$VERSION" scripts/make-cask.sh
+  fi
 fi
 echo
-echo "built: $APP"
+echo "built: $APP ($ARCH)"
