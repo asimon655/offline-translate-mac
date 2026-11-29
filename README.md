@@ -18,16 +18,21 @@ through the [offline-translate](https://github.com/asimon655/offline-translate) 
   removes language packs, about 55 MB each.
 - **Speed:** about 30 ms per sentence once a language is loaded. Models you haven't used for a
   while are unloaded to free memory.
-- **Distribution:** Apple Silicon, macOS 14 or later. The app is 113 MB with Python bundled, and
-  the DMG is 49 MB.
+- **Distribution:** separate builds for Apple Silicon and Intel Macs, macOS 14 or later. The app is
+  113 MB with Python bundled, and the DMG is 49 MB.
 
 ## Install
 
-**Requirements:** a Mac with Apple Silicon (M1 or later) and macOS 14 Sonoma or later.
+**Requirements:** macOS 14 Sonoma or later, on Apple Silicon (M1 or later) or an Intel Mac.
 
-1. Download the latest `OfflineTranslate-*.dmg` from the
+1. Download the latest DMG for your Mac from the
    [Releases page](https://github.com/asimon655/offline-translate-mac/releases) and drag
-   **Offline Translate** into Applications.
+   **Offline Translate** into Applications:
+   - `OfflineTranslate-*-AppleSilicon.dmg` for M1 and later
+   - `OfflineTranslate-*-Intel.dmg` for Intel Macs
+
+   Not sure which one you have? Apple menu → About This Mac: *Chip* means Apple Silicon,
+   *Processor* means Intel.
 2. The app isn't notarized by Apple yet, so macOS blocks it the first time you open it. Run this once
    in Terminal:
    ```bash
@@ -82,9 +87,26 @@ Then:
 ```bash
 scripts/build-app.sh --dev     # quick: the app runs the helper from ../offline-translate/.venv
 scripts/build-app.sh           # release: bundles Python 3.14 + offline-translate into the app
-scripts/build-app.sh --dmg     # release + dist/OfflineTranslate-<version>.dmg + Homebrew cask
+scripts/build-app.sh --dmg     # release + dist/OfflineTranslate-<version>-<AppleSilicon|Intel>.dmg
 open "build/Offline Translate.app"
 ```
+
+The build targets the Mac you build on. Set `ARCH=arm64` or `ARCH=x86_64` to choose; an Intel build on
+Apple Silicon needs Rosetta (`softwareupdate --install-rosetta`). Once both DMGs are in `dist/`,
+`--dmg` also writes the Homebrew cask (`scripts/make-cask.sh`), which picks the right DMG per Mac.
+
+The two builds bundle different Python stacks. `ai-edge-litert` (LiteRT, the TensorFlow Lite runtime)
+stopped publishing Intel Mac wheels after 1.0.1, which supports Python up to 3.11:
+
+| | Apple Silicon | Intel |
+|---|---|---|
+| Python | 3.14 | 3.11 |
+| ai-edge-litert | latest | 1.0.1 |
+| NumPy | latest | 1.26 (litert 1.0.1 needs NumPy 1.x) |
+
+`scripts/smoke-test.sh "build/Offline Translate.app"` downloads a real language pack, translates with
+the bundled Python and starts the app with `--snapshot`. CI runs it on each DMG on a Mac of that
+architecture.
 
 The release build gets a relocatable Python
 ([python-build-standalone](https://github.com/astral-sh/python-build-standalone)) through `uv`.
@@ -132,14 +154,15 @@ Two workarounds for building without Xcode:
 
 ### Releases
 
-GitHub Actions (`.github/workflows/build.yml`) runs the tests and builds the app on every push. To
-publish a release, bump `packaging/version` if needed and push a tag:
+GitHub Actions (`.github/workflows/build.yml`) runs the tests and builds both DMGs on every push. Each DMG
+is then smoke-tested on its own architecture (`macos-26` for Apple Silicon, `macos-15-intel` for Intel).
+To publish a release, bump `packaging/version` if needed and push a tag:
 
 ```bash
 git tag v0.1.0-beta.2 && git push origin v0.1.0-beta.2
 ```
 
-The workflow builds the DMG and the Homebrew cask and attaches them to a new GitHub release. Tags
+The workflow attaches both DMGs and the Homebrew cask to a new GitHub release once both smoke tests pass. Tags
 with a suffix like `-beta.2` are marked as pre-releases. CI builds are ad-hoc signed and not
 notarized.
 
@@ -158,9 +181,9 @@ Sources/OfflineTranslate/   the app (AppKit + SwiftUI)
   SelectionReader.swift     AX selected text → ⌘C fallback; ⌘V paste for "Replace"
   Shortcut.swift            Carbon RegisterEventHotKey, key names
   StatusMenu.swift, Settings.swift, Languages.swift, Onboarding.swift, ScreenText.swift
-scripts/                    build-app.sh, make-icon.swift, swift (SwiftPM wrapper)
+scripts/                    build-app.sh, make-cask.sh, smoke-test.sh, make-icon.swift, swift (SwiftPM wrapper)
 packaging/                  Info.plist, entitlements, Homebrew cask template, version, release notes
-.github/workflows/build.yml CI: tests, build, DMG and GitHub release on tags
+.github/workflows/build.yml CI: tests, both builds, smoke tests, GitHub release on tags
 ```
 
 The app starts `offline-translate-helper` once and keeps it running. The helper's JSON-lines

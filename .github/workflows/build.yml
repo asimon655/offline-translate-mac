@@ -1,7 +1,8 @@
 name: Build
 
-# Every push and pull request: run the tests and build the app.
-# A tag like v0.1.0 or v0.1.0-beta.1: also build the DMG and publish a GitHub release
+# Every push and pull request: run the tests, build the app for Apple Silicon and for Intel, and smoke-test each
+# DMG on a Mac of that architecture.
+# A tag like v0.1.0 or v0.1.0-beta.1: also publish a GitHub release with both DMGs and the Homebrew cask
 # (tags with a "-" suffix are marked as pre-releases).
 on:
   push:
@@ -20,7 +21,16 @@ env:
 
 jobs:
   build:
+    # Both architectures build on Apple Silicon with the same toolchain; the Intel Python runs through Rosetta.
     runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            name: AppleSilicon
+          - arch: x86_64
+            name: Intel
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,28 +49,95 @@ jobs:
           sw_vers
           swift --version
 
+      - name: Rosetta
+        if: matrix.arch == 'x86_64'
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+
       - name: Test
+        if: matrix.arch == 'arm64'
         run: scripts/swift test
 
       - name: Version
+        id: version
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            VERSION="${GITHUB_REF_NAME#v}"
           else
-            echo "VERSION=$(cat packaging/version)-dev.$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+            VERSION="$(cat packaging/version)-dev.$(git rev-parse --short HEAD)"
           fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Build app and DMG
         env:
+          ARCH: ${{ matrix.arch }}
           LIB_DIR: ${{ github.workspace }}/.lib/offline-translate
         run: scripts/build-app.sh --dmg
 
       - uses: actions/upload-artifact@v7
         with:
-          name: OfflineTranslate-${{ env.VERSION }}
-          path: |
-            dist/OfflineTranslate-*.dmg
-            dist/offline-translate.rb
+          name: OfflineTranslate-${{ env.VERSION }}-${{ matrix.name }}
+          path: dist/OfflineTranslate-*-${{ matrix.name }}.dmg
+          if-no-files-found: error
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+  smoke-test:
+    # Each DMG on a Mac of its own architecture: a real translation and an app launch.
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: AppleSilicon
+            runner: macos-26
+          - name: Intel
+            runner: macos-15-intel
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: OfflineTranslate-${{ env.VERSION }}-${{ matrix.name }}
+          path: dist
+
+      - name: Smoke test
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "dist/OfflineTranslate-$VERSION-${{ matrix.name }}.dmg"
+          scripts/smoke-test.sh "$RUNNER_TEMP/dmg/Offline Translate.app" "$RUNNER_TEMP/snapshots"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: snapshots-${{ matrix.name }}
+          path: ${{ runner.temp }}/snapshots
+          if-no-files-found: ignore
+
+  release:
+    needs: [build, smoke-test]
+    runs-on: macos-26
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: OfflineTranslate-*
+          merge-multiple: true
+          path: dist
+
+      - name: Homebrew cask
+        run: scripts/make-cask.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: offline-translate-cask-${{ env.VERSION }}
+          path: dist/offline-translate.rb
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -69,6 +146,9 @@ jobs:
         run: |
           PRERELEASE=()
           [[ "$VERSION" == *-* ]] && PRERELEASE=(--prerelease)
-          gh release create "$GITHUB_REF_NAME" dist/OfflineTranslate-"$VERSION".dmg dist/offline-translate.rb \
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/OfflineTranslate-$VERSION-AppleSilicon.dmg" \
+            "dist/OfflineTranslate-$VERSION-Intel.dmg" \
+            dist/offline-translate.rb \
             --title "Offline Translate $VERSION" --generate-notes "${PRERELEASE[@]}" \
             --notes-file packaging/release-notes.md
