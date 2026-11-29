@@ -84,7 +84,11 @@ else
   rm -f "$HELPER/lib/python$PY_VERSION/EXTERNALLY-MANAGED"
 
   step "Installing offline-translate from $LIB_DIR"
-  uv pip install --quiet --python "$HELPER/bin/python3" "$LIB_DIR" ${EXTRA_REQS[@]+"${EXTRA_REQS[@]}"}
+  # Native packages only as prebuilt wheels: when the newest release has no wheel for this Python/arch (e.g.
+  # sentencepiece 0.2.3 on Intel + 3.11), uv picks an older one instead of compiling C++ from source.
+  uv pip install --quiet --python "$HELPER/bin/python3" \
+    --only-binary ai-edge-litert --only-binary numpy --only-binary sentencepiece \
+    "$LIB_DIR" ${EXTRA_REQS[@]+"${EXTRA_REQS[@]}"}
 
   step "Trimming"
   STD="$HELPER/lib/python$PY_VERSION"
