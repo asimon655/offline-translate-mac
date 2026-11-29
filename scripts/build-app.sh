@@ -25,11 +25,12 @@ for arg in "$@"; do
 done
 
 # Target architecture. Intel needs an older Python: ai-edge-litert 1.0.1 (cp39-cp311) is the last LiteRT release
-# with macOS x86_64 wheels, so the Intel build pins it and Python 3.11.
+# with macOS x86_64 wheels, so the Intel build pins it and Python 3.11. It was compiled against NumPy 1.x and fails
+# with NumPy 2 at the first model load ("_ARRAY_API not found"), so NumPy stays below 2 there.
 ARCH="${ARCH:-$([[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == 1 ]] && echo arm64 || uname -m)}"
 case "$ARCH" in
   arm64)  PY_ARCH=aarch64; DEFAULT_PY=3.14; EXTRA_REQS=(); ARCH_NAME=AppleSilicon ;;
-  x86_64) PY_ARCH=x86_64;  DEFAULT_PY=3.11; EXTRA_REQS=("ai-edge-litert==1.0.1"); ARCH_NAME=Intel ;;
+  x86_64) PY_ARCH=x86_64;  DEFAULT_PY=3.11; EXTRA_REQS=("ai-edge-litert==1.0.1" "numpy<2"); ARCH_NAME=Intel ;;
   *) echo "unknown ARCH $ARCH (use arm64 or x86_64)" >&2; exit 2 ;;
 esac
 LIB_DIR="${LIB_DIR:-$ROOT/../offline-translate}"

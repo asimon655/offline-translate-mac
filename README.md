@@ -102,6 +102,7 @@ stopped publishing Intel Mac wheels after 1.0.1, which supports Python up to 3.1
 |---|---|---|
 | Python | 3.14 | 3.11 |
 | ai-edge-litert | latest | 1.0.1 |
+| NumPy | latest | 1.26 (litert 1.0.1 needs NumPy 1.x) |
 
 `scripts/smoke-test.sh "build/Offline Translate.app"` downloads a real language pack, translates with
 the bundled Python and starts the app with `--snapshot`. CI runs it on each DMG on a Mac of that
